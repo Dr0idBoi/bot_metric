@@ -1,0 +1,36 @@
+# Telegram Bot Framework
+aiogram==3.13.1
+
+# Database
+sqlalchemy[asyncio]==2.0.35
+asyncpg==0.29.0
+aiosqlite==0.20.0
+alembic==1.14.0
+greenlet==3.1.1
+
+# Scheduler
+apscheduler==3.10.4
+
+# OpenAI
+openai==1.54.4
+
+# Config & Utils
+python-dotenv==1.0.1
+pydantic==2.9.2
+pydantic-settings==2.6.1
+
+# Date/Time
+python-dateutil==2.9.0.post0
+pytz==2024.2
+
+# Testing
+pytest==8.3.3
+pytest-asyncio==0.24.0
+pytest-cov==5.0.0
+
+# Dev
+black==24.10.0
+isort==5.13.2
+mypy==1.13.0
+
+

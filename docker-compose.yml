@@ -1,0 +1,11 @@
+services:
+  bot:
+    build: .
+    container_name: metrics-bot
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: sqlite+aiosqlite:///./dev.db
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
