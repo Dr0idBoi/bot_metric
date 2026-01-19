@@ -8,6 +8,7 @@ from aiogram import Bot
 
 from src.config import get_settings
 from src.db.base import get_async_session
+from src.db.enums import ProjectState
 from src.db.models import Project
 from src.db.repositories import EmployeeRepository, MessageRepository
 
@@ -21,6 +22,18 @@ class NotificationService:
         self.bot = bot
         self.settings = get_settings()
 
+    async def _get_admin_chat_ids(self, include_owner: bool = True) -> set[int]:
+        """Собрать chat_id активных администраторов (по умолчанию с владельцем)."""
+        admin_ids: set[int] = set()
+        if include_owner:
+            admin_ids.add(self.settings.owner_tg_id)
+        async with get_async_session() as session:
+            employee_repo = EmployeeRepository(session)
+            admin_ids.update(await employee_repo.get_admin_ids())
+        if not include_owner:
+            admin_ids.discard(self.settings.owner_tg_id)
+        return admin_ids
+
     async def notify_project_created(self, project: Project) -> None:
         """Уведомление о подключении к новому проекту."""
         text = (
@@ -28,7 +41,7 @@ class NotificationService:
             f"📅 Дедлайн: {project.deadline_date.strftime('%d.%m.%Y')}\n"
             f"💬 Чат: {project.title}"
         )
-        await self._send_to_owner(text)
+        await self._broadcast(text, include_owner=True)
 
     async def notify_sla_breach(
         self,
@@ -48,7 +61,7 @@ class NotificationService:
             f"🕐 Последнее сообщение пользователя: {opened_at_str}\n"
             f"👥 Сотрудники в чате: {employees_str}"
         )
-        await self._send_to_owner(text)
+        await self._broadcast(text, include_owner=True)
 
     async def notify_inactivity(
         self,
@@ -60,7 +73,7 @@ class NotificationService:
             f"⚠️ В проекте {project.project_code} нет сообщений "
             f"уже {days_inactive} дней."
         )
-        await self._send_to_owner(text)
+        await self._broadcast(text, include_owner=True)
 
     async def notify_deadline_reminder(
         self,
@@ -76,7 +89,7 @@ class NotificationService:
             lines.append(f"• {project.project_code} — дедлайн {deadline_str} (осталось {days_left} дн.)")
 
         text = f"⏳ Напоминание по дедлайнам:\n\n" + "\n".join(lines)
-        await self._send_to_owner(text)
+        await self._broadcast(text, include_owner=True)
 
     async def notify_monday_no_activity(self, project: Project) -> None:
         """Уведомление: в понедельник не было сообщений от сотрудников."""
@@ -84,17 +97,55 @@ class NotificationService:
             f"⚠️ Понедельник-чек: по проекту {project.project_code} "
             f"сегодня не было сообщений от сотрудников."
         )
-        await self._send_to_owner(text)
+        await self._broadcast(text, include_owner=True)
 
-    async def _send_to_owner(self, text: str) -> None:
-        """Отправляет сообщение владельцу."""
-        try:
-            await self.bot.send_message(
-                chat_id=self.settings.owner_tg_id,
-                text=text,
+    async def notify_state_changed(self, project: Project) -> None:
+        """Сообщить всем админам и владельцу о смене статуса проекта."""
+        state_labels = {
+            ProjectState.NOT_AGREED: "НЕ СОГЛАСОВАНО",
+            ProjectState.AGREED: "СОГЛАСОВАНО",
+            ProjectState.CLOSED: "ЗАКРЫТО",
+        }
+        state_str = state_labels.get(project.state, project.state.value)
+        
+        # Разные сообщения в зависимости от статуса
+        if project.state == ProjectState.AGREED:
+            text = (
+                f"✅ Проект {project.project_code} согласован!\n"
+                f"📅 Дедлайн: {project.deadline_date.strftime('%d.%m.%Y')}"
             )
-        except Exception as e:
-            logger.error(f"Ошибка отправки уведомления владельцу: {e}")
+        elif project.state == ProjectState.CLOSED:
+            text = (
+                f"🎉 Проект {project.project_code} закрыт!\n"
+                f"📅 Дедлайн был: {project.deadline_date.strftime('%d.%m.%Y')}"
+            )
+        else:
+            text = (
+                f"ℹ️ Статус проекта {project.project_code} обновлён: {state_str}\n"
+                f"📅 Дедлайн: {project.deadline_date.strftime('%d.%m.%Y')}"
+            )
+        
+        await self._broadcast(text, include_owner=True)
+
+    async def notify_admin_action(self, project: Project, text: str) -> None:
+        """Сообщить только администраторам (без владельца) о требуемом действии."""
+        action_text = (
+            f"{text}\n\nПроект: {project.project_code}\n"
+            f"Дедлайн: {project.deadline_date.strftime('%d.%m.%Y')}"
+        )
+        await self._broadcast(action_text, include_owner=False)
+
+    async def _broadcast(self, text: str, include_owner: bool = True) -> None:
+        """Отправляет сообщение всем администраторам (и владельцу, если нужно)."""
+        recipients = await self._get_admin_chat_ids(include_owner=include_owner)
+        for chat_id in recipients:
+            try:
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                )
+            except Exception as e:
+                logger.error(f"Ошибка отправки уведомления администратору {chat_id}: {e}")
 
     async def _get_employee_names(self, user_ids: list[int]) -> list[str]:
         """Получает имена сотрудников по их ID."""
@@ -118,5 +169,3 @@ class NotificationService:
             message_repo = MessageRepository(session)
             employee_ids = await message_repo.get_employees_in_project(project_id)
             return list(employee_ids)
-
-

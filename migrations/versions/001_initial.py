@@ -43,7 +43,7 @@ def upgrade() -> None:
         sa.Column("deadline_date", sa.Date(), nullable=False),
         sa.Column(
             "state",
-            sa.Enum("NOT_AGREED", "IN_APPROVAL", "AGREED", name="projectstate"),
+            sa.Enum("NOT_AGREED", "IN_APPROVAL", "AGREED", "CLOSED", name="projectstate"),
             nullable=False,
             server_default="NOT_AGREED",
         ),

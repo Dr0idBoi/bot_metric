@@ -54,7 +54,11 @@ class ResponseEventRepository:
             )
         )
         if employees_only:
-            query = query.where(ResponseEvent.responder_role == ResponderRole.EMPLOYEE)
+            query = query.where(
+                ResponseEvent.responder_role.in_(
+                    [ResponderRole.EMPLOYEE, ResponderRole.OWNER]
+                )
+            )
 
         result = await self.session.execute(query)
         return result.scalar_one_or_none()
@@ -82,7 +86,10 @@ class ResponseEventRepository:
         )
         if employees_only:
             base_filter = and_(
-                base_filter, ResponseEvent.responder_role == ResponderRole.EMPLOYEE
+                base_filter,
+                ResponseEvent.responder_role.in_(
+                    [ResponderRole.EMPLOYEE, ResponderRole.OWNER]
+                ),
             )
 
         # Min
@@ -134,7 +141,11 @@ class ResponseEventRepository:
             )
         )
         if employees_only:
-            query = query.where(ResponseEvent.responder_role == ResponderRole.EMPLOYEE)
+            query = query.where(
+                ResponseEvent.responder_role.in_(
+                    [ResponderRole.EMPLOYEE, ResponderRole.OWNER]
+                )
+            )
 
         query = query.group_by(Project.project_code).order_by(Project.project_code)
 

@@ -143,7 +143,8 @@ class MetricsService:
                         period=period,
                         total_messages=total,
                         user_messages=counts.get("USER", 0),
-                        employee_messages=counts.get("EMPLOYEE", 0),
+                        employee_messages=counts.get("EMPLOYEE", 0)
+                        + counts.get("OWNER", 0),
                         avg_response_time_sec=round(avg_time, 2) if avg_time else None,
                         min_response_time_sec=min_max["min_time"],
                         min_response_user_id=min_max["min_user_id"],

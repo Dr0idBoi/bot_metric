@@ -59,6 +59,9 @@ class Project(Base):
     agreed_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    
+    # Список клиентов (JSON array с user_id и username)
+    clients: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(
@@ -98,6 +101,7 @@ class Employee(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -208,5 +212,3 @@ class ResponseEvent(Base):
 
     def __repr__(self) -> str:
         return f"<ResponseEvent {self.id} request={self.request_id} time={self.response_time_sec}s>"
-
-

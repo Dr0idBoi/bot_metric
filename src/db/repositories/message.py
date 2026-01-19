@@ -52,7 +52,9 @@ class MessageRepository:
             select(distinct(Message.from_user_id)).where(
                 and_(
                     Message.project_id == project_id,
-                    Message.from_role == MessageRole.EMPLOYEE,
+                    Message.from_role.in_(
+                        [MessageRole.EMPLOYEE, MessageRole.OWNER]
+                    ),
                 )
             )
         )
@@ -114,7 +116,12 @@ class MessageRepository:
                 func.date(Message.date_ts).label("day"),
                 func.count(Message.id).label("total"),
                 func.sum(case((Message.from_role == MessageRole.USER, 1), else_=0)).label("user_count"),
-                func.sum(case((Message.from_role == MessageRole.EMPLOYEE, 1), else_=0)).label("employee_count"),
+                func.sum(
+                    case(
+                        (Message.from_role.in_([MessageRole.EMPLOYEE, MessageRole.OWNER]), 1),
+                        else_=0,
+                    )
+                ).label("employee_count"),
                 
             )
             .where(
@@ -148,7 +155,9 @@ class MessageRepository:
             select(func.count(Message.id)).where(
                 and_(
                     Message.project_id == project_id,
-                    Message.from_role == MessageRole.EMPLOYEE,
+                    Message.from_role.in_(
+                        [MessageRole.EMPLOYEE, MessageRole.OWNER]
+                    ),
                     Message.date_ts >= start_of_day,
                     Message.date_ts <= end_of_day,
                 )
@@ -170,7 +179,12 @@ class MessageRepository:
                 func.date(Message.date_ts).label("day"),
                 func.count(Message.id).label("total"),
                 func.sum(case((Message.from_role == MessageRole.USER, 1), else_=0)).label("user_count"),
-                func.sum(case((Message.from_role == MessageRole.EMPLOYEE, 1), else_=0)).label("employee_count"),
+                func.sum(
+                    case(
+                        (Message.from_role.in_([MessageRole.EMPLOYEE, MessageRole.OWNER]), 1),
+                        else_=0,
+                    )
+                ).label("employee_count"),
             )
             .join(Project, Message.project_id == Project.id)
             .where(
@@ -192,5 +206,4 @@ class MessageRepository:
             }
             for row in result.all()
         ]
-
 

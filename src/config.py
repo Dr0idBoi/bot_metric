@@ -42,6 +42,10 @@ class Settings(BaseSettings):
         default=r"(?i)\bсогласовано\b",
         description="Регулярка для подтверждения согласования",
     )
+    close_confirm_regex: str = Field(
+        default=r"(?i)\bзакрыто\b",
+        description="Регулярка для подтверждения закрытия проекта",
+    )
     sla_reply_threshold_seconds: int = Field(
         default=3600, description="Порог SLA в секундах"
     )
@@ -52,7 +56,7 @@ class Settings(BaseSettings):
         default=5, description="Интервал проверки SLA в минутах"
     )
 
-    @field_validator("agreement_link_regex", "agreement_confirm_regex")
+    @field_validator("agreement_link_regex", "agreement_confirm_regex", "close_confirm_regex")
     @classmethod
     def validate_regex(cls, v: str) -> str:
         """Проверяем валидность регулярных выражений."""
@@ -71,6 +75,11 @@ class Settings(BaseSettings):
     def agreement_confirm_pattern(self) -> re.Pattern:
         """Скомпилированный паттерн для подтверждения согласования."""
         return re.compile(self.agreement_confirm_regex)
+
+    @property
+    def close_confirm_pattern(self) -> re.Pattern:
+        """Скомпилированный паттерн для подтверждения закрытия проекта."""
+        return re.compile(self.close_confirm_regex)
 
     @property
     def is_openai_enabled(self) -> bool:

@@ -7,8 +7,8 @@ class ProjectState(str, Enum):
     """Состояние проекта по согласованию ТЗ."""
 
     NOT_AGREED = "NOT_AGREED"  # Не согласовано
-    IN_APPROVAL = "IN_APPROVAL"  # На согласовании
     AGREED = "AGREED"  # Согласовано
+    CLOSED = "CLOSED"  # Закрыто
 
 
 class MessageRole(str, Enum):
@@ -45,5 +45,3 @@ class MessageType(str, Enum):
     VIDEO = "video"
     DOCUMENT = "document"
     OTHER = "other"
-
-

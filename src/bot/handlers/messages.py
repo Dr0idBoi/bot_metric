@@ -76,6 +76,7 @@ async def on_group_message(message: Message) -> None:
 
         # Дополнительная проверка для state-machine согласования
         await _check_agreement_confirmation(message)
+        await _check_close_confirmation(message)
 
     except Exception as e:
         logger.exception(f"Ошибка обработки сообщения: {e}")
@@ -89,9 +90,6 @@ async def _check_agreement_confirmation(message: Message) -> None:
     ответом на сообщение с agreement_message_id.
     """
     if not message.text:
-        return
-
-    if not message.reply_to_message:
         return
 
     settings = get_settings()
@@ -112,17 +110,13 @@ async def _check_agreement_confirmation(message: Message) -> None:
         if not settings.agreement_confirm_pattern.search(message.text):
             return
 
-        # Проверяем, что это ответ на сообщение со ссылкой согласования
         project_repo = ProjectRepository(session)
         project = await project_repo.get_by_chat_id(message.chat.id)
 
         if not project:
             return
 
-        if project.state != ProjectState.IN_APPROVAL:
-            return
-
-        if project.agreement_message_id != message.reply_to_message.message_id:
+        if project.state == ProjectState.CLOSED:
             return
 
         # Все условия выполнены — подтверждаем согласование
@@ -132,6 +126,54 @@ async def _check_agreement_confirmation(message: Message) -> None:
 
         logger.info(f"Проект {project.project_code}: переход в AGREED")
 
+        project.state = ProjectState.AGREED
+        notification_service = NotificationService(message.bot)
+        await notification_service.notify_admin_action(
+            project,
+            "Клиент ответил «согласовано». Отправьте ссылку на подписание документов.",
+        )
+        await notification_service.notify_state_changed(project)
+
+
+async def _check_close_confirmation(message: Message) -> None:
+    """
+    Проверяет ответ клиента на сообщение о закрытии проекта.
+    Условие: USER отвечает "закрыто" (регулярка CLOSE_CONFIRM_REGEX) на сообщение в чате проекта.
+    """
+    if not message.text:
+        return
+
+    settings = get_settings()
+
+    user_id = message.from_user.id if message.from_user else 0
+    if user_id == settings.owner_tg_id:
+        return
+
+    async with get_async_session() as session:
+        from src.db.repositories import EmployeeRepository
+
+        employee_repo = EmployeeRepository(session)
+        if await employee_repo.is_employee(user_id):
+            return
+
+        if not settings.close_confirm_pattern.search(message.text):
+            return
+
+        project_repo = ProjectRepository(session)
+        project = await project_repo.get_by_chat_id(message.chat.id)
+        if not project:
+            return
+
+        if project.state == ProjectState.CLOSED:
+            return
+
+        # Закрываем проект
+        await project_repo.update_state(project.id, ProjectState.CLOSED)
+        project.state = ProjectState.CLOSED
+
+        notification_service = NotificationService(message.bot)
+        await notification_service.notify_state_changed(project)
+
 
 # === Обработка сообщений в личке (для будущих расширений) ===
 @router.message(F.chat.type == "private")
@@ -140,12 +182,15 @@ async def on_private_message(message: Message) -> None:
     # Пока просто отвечаем справкой
     help_text = (
         "👋 Привет! Я бот мониторинга проектных групп.\n\n"
-        "<b>Команды:</b>\n"
+        "<b>Команды (для владельца и админов):</b>\n"
         "/whoami — показать ваш user_id\n"
         "/projects — список проектов\n"
         "/employees — список сотрудников\n"
         "/addemployee — добавить сотрудника\n"
         "/removeemployee — удалить сотрудника\n"
+        "/addadmin — назначить администратора (только владелец)\n"
+        "/removeadmin — снять администратора (только владелец)\n"
+        "/project — вручную сменить статус проекта\n"
         "/deadlines — ближайшие дедлайны\n"
         "/stats — общая статистика\n"
         "/report — отчёт по проекту\n\n"

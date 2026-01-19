@@ -38,7 +38,16 @@ class ProjectRepository:
         return result.scalar_one_or_none()
 
     async def get_all_active(self) -> Sequence[Project]:
-        """Получить все проекты."""
+        """Получить все проекты, кроме закрытых (для активных списков)."""
+        result = await self.session.execute(
+            select(Project)
+            .where(Project.state != ProjectState.CLOSED)
+            .order_by(Project.deadline_date)
+        )
+        return result.scalars().all()
+
+    async def get_all_for_listing(self) -> Sequence[Project]:
+        """Получить все проекты для вывода списков (включая закрытые)."""
         result = await self.session.execute(
             select(Project).order_by(Project.deadline_date)
         )
@@ -115,11 +124,29 @@ class ProjectRepository:
             update(Project)
             .where(Project.id == project_id)
             .values(
-                state=ProjectState.IN_APPROVAL,
                 agreement_link=link,
                 agreement_message_id=message_id,
                 agreement_sent_at=sent_at,
                 # Сбрасываем поля согласования
+                agreed_message_id=None,
+                agreed_at=None,
+            )
+        )
+
+    async def set_agreement_template(
+        self,
+        project_id: int,
+        message_id: int,
+        sent_at: datetime,
+    ) -> None:
+        """Зафиксировать сообщение-шаблон для согласования ТЗ (без ссылки)."""
+        await self.session.execute(
+            update(Project)
+            .where(Project.id == project_id)
+            .values(
+                agreement_message_id=message_id,
+                agreement_sent_at=sent_at,
+                agreement_link=None,
                 agreed_message_id=None,
                 agreed_at=None,
             )
@@ -155,6 +182,7 @@ class ProjectRepository:
             select(Project)
             .where(Project.deadline_date >= today)
             .where(Project.deadline_date <= end_date)
+            .where(Project.state != ProjectState.CLOSED)
             .order_by(Project.deadline_date)
         )
         return result.scalars().all()
@@ -167,8 +195,33 @@ class ProjectRepository:
             select(Project).where(
                 (Project.last_message_at.is_(None))
                 | (Project.last_message_at < threshold_datetime)
-            )
+            ).where(Project.state != ProjectState.CLOSED)
         )
         return result.scalars().all()
 
+    async def update_clients(self, project_id: int, clients_json: str) -> None:
+        """Обновить список клиентов проекта."""
+        await self.session.execute(
+            update(Project)
+            .where(Project.id == project_id)
+            .values(clients=clients_json)
+        )
 
+    async def get_clients_in_project(self, chat_id: int) -> list[dict]:
+        """Получить список клиентов в проекте из сообщений."""
+        from src.db.models import Message
+        from src.db.enums import MessageRole
+        from src.config import get_settings
+        
+        settings = get_settings()
+        
+        # Получаем всех уникальных пользователей, которые писали в чате
+        result = await self.session.execute(
+            select(Message.from_user_id)
+            .where(Message.chat_id == chat_id)
+            .where(Message.from_role == MessageRole.USER)
+            .distinct()
+        )
+        user_ids = result.scalars().all()
+        
+        return [{"user_id": uid} for uid in user_ids]

@@ -1,6 +1,7 @@
 """Обработчик входящих сообщений."""
 
 import logging
+import re
 from datetime import datetime
 from typing import Optional
 
@@ -59,6 +60,8 @@ class MessageProcessor:
 
         # Владелец
         if user_id == settings.owner_tg_id:
+            employee_repo = EmployeeRepository(session)
+            await employee_repo.add_or_update(user_id, is_admin=True)
             return MessageRole.OWNER
 
         # Сотрудник
@@ -151,7 +154,13 @@ class MessageProcessor:
 
             # Проверяем state-machine согласования
             await cls._process_agreement_state(
-                session, project, role, message_id, message_date, text
+                session,
+                project,
+                role,
+                message_id,
+                message_date,
+                text,
+                message.reply_to_message.message_id if message.reply_to_message else None,
             )
 
     @classmethod
@@ -227,35 +236,84 @@ class MessageProcessor:
         message_id: int,
         message_date: datetime,
         text: Optional[str],
+        replied_to_message_id: Optional[int] = None,
     ) -> None:
-        """Обрабатывает state-machine согласования ТЗ."""
+        """Обрабатывает вспомогательные действия по согласованию ТЗ и закрытию проекта.
+
+        Логика:
+        - Если сотрудник/владелец/админ отправил шаблон (на согласование ТЗ или на закрывающий акт),
+          фиксируем id сообщения в проекте (agreement_message_id).
+        - Если клиент ответил (reply) на зафиксированный шаблон:
+          - при совпадении паттерна согласования (agreement_confirm_pattern) переводим в AGREED
+            и уведомляем админов (без владельца) о необходимости отправить ссылку на подпись,
+            затем уведомляем всех о смене статуса;
+          - при ответе с "закрыто" переводим в CLOSED и уведомляем всех.
+        """
         if not text:
             return
-
+            
         settings = get_settings()
         project_repo = ProjectRepository(session)
 
-        # Переход NOT_AGREED / IN_APPROVAL -> IN_APPROVAL
-        # Когда сотрудник отправляет ссылку
-        if role == MessageRole.EMPLOYEE:
-            match = settings.agreement_link_pattern.search(text)
-            if match:
-                link = match.group(0)
-                await project_repo.set_agreement_link(
-                    project.id, link, message_id, message_date
-                )
+        # 1) Сотрудник/владелец/админ прислал шаблон — сохраняем его как шаблон согласования/закрытия
+        if role in (MessageRole.EMPLOYEE, MessageRole.OWNER):
+            # Шаблон на согласование ТЗ (ищем ключевые слова)
+            if re.search(r"подписани[яе]\s+тз", text, flags=re.IGNORECASE):
+                await project_repo.set_agreement_template(project.id, message_id, message_date)
                 logger.info(
-                    f"Проект {project.project_code}: "
-                    f"переход в IN_APPROVAL, ссылка: {link}"
+                    f"Проект {project.project_code}: сохранён шаблон согласования ТЗ (message_id={message_id})"
                 )
+                return
 
-        # Переход IN_APPROVAL -> AGREED
-        # Когда пользователь отвечает "согласовано" на сообщение со ссылкой
-        if role == MessageRole.USER and project.state == ProjectState.IN_APPROVAL:
+            # Шаблон на закрывающий акт / завершение проекта
+            if re.search(r"подписани[яe].{0,30}закрыва", text, flags=re.IGNORECASE) or re.search(
+                r"проект\s+закончен", text, flags=re.IGNORECASE
+            ):
+                await project_repo.set_agreement_template(project.id, message_id, message_date)
+                logger.info(
+                    f"Проект {project.project_code}: сохранён шаблон закрытия проекта (message_id={message_id})"
+                )
+                return
+
+        # 2) Клиент ответил на шаблон — обрабатываем подтверждение
+        if role == MessageRole.USER and replied_to_message_id and project.agreement_message_id:
+            if replied_to_message_id != project.agreement_message_id:
+                return
+
+            # Подтверждение согласования (настройка через AGREEMENT_CONFIRM_REGEX)
             if settings.agreement_confirm_pattern.search(text):
-                # Проверяем, что это ответ на сообщение со ссылкой
-                # (нужен reply_to_message_id)
-                # Это проверяется в handlers, т.к. нужен message.reply_to_message
-                pass
+                await project_repo.set_agreed(project.id, message_id, message_date)
+                logger.info(
+                    f"Проект {project.project_code}: клиент подтвердил согласование (message_id={message_id})"
+                )
+                # Уведомляем администраторам (без владельца) — нужно отправить ссылку цифровой подписи
+                from src.services.notifications import NotificationService
+                from src.bot.bot import create_bot
 
+                bot = create_bot()
+                notif = NotificationService(bot)
+                await notif.notify_admin_action(
+                    project,
+                    "✅ Клиент подтвердил согласование. Пожалуйста, отправьте ему ссылку на цифровую подпись/подписание документов.",
+                )
+                # Также уведомляем всех о смене статуса (включая владельца)
+                project.state = ProjectState.AGREED
+                await notif.notify_state_changed(project)
+                await bot.session.close()
+                return
 
+            # Подтверждение закрытия проекта
+            if settings.close_confirm_pattern.search(text):
+                await project_repo.update_state(project.id, ProjectState.CLOSED)
+                logger.info(
+                    f"Проект {project.project_code}: клиент подтвердил закрытие (message_id={message_id})"
+                )
+                from src.services.notifications import NotificationService
+                from src.bot.bot import create_bot
+
+                bot = create_bot()
+                notif = NotificationService(bot)
+                project.state = ProjectState.CLOSED
+                await notif.notify_state_changed(project)
+                await bot.session.close()
+                return

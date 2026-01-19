@@ -21,21 +21,16 @@ class ParsedProject:
 class ProjectParser:
     """Парсер названий проектных чатов формата 'c-XXXX до DD.MM'."""
 
-    # Паттерн: c-8561 до 25.06
-    PATTERN = re.compile(r"^(c-\d+)\s+до\s+(\d{2})\.(\d{2})$", re.IGNORECASE)
+    # Ищем обязательную часть в любом месте названия, допускаем лишний текст после неё
+    PATTERN = re.compile(r"(c-\d+)\s+до\s+(\d{2})[./](\d{2})", re.IGNORECASE)
 
     @classmethod
     def parse(cls, title: str) -> Optional[ParsedProject]:
         """
         Парсит название чата и возвращает код проекта и дедлайн.
-
-        Args:
-            title: Название чата
-
-        Returns:
-            ParsedProject или None если не соответствует формату
+        Дополнительные слова/строки после шаблона игнорируются.
         """
-        match = cls.PATTERN.match(title.strip())
+        match = cls.PATTERN.search(title.strip())
         if not match:
             return None
 
