@@ -22,7 +22,7 @@ class ProjectParser:
     """Парсер названий проектных чатов формата 'c-XXXX до DD.MM'."""
 
     # Ищем обязательную часть в любом месте названия, допускаем лишний текст после неё
-    PATTERN = re.compile(r"(c-\d+)\s+до\s+(\d{2})[./](\d{2})", re.IGNORECASE)
+    PATTERN = re.compile(r"([c\u0441]-\d+)\s+до\s+(\d{2})[./](\d{2})", re.IGNORECASE)
 
     @classmethod
     def parse(cls, title: str) -> Optional[ParsedProject]:
@@ -34,7 +34,7 @@ class ProjectParser:
         if not match:
             return None
 
-        project_code = match.group(1).lower()
+        project_code = match.group(1).lower().replace("\u0441", "c")
         day = int(match.group(2))
         month = int(match.group(3))
 
