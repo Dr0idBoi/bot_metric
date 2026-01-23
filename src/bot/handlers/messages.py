@@ -5,6 +5,7 @@ import logging
 from aiogram import F, Router
 from aiogram.types import ChatMemberUpdated, Message
 
+from src.bot.handlers.commands import HELP_TEXT
 from src.config import get_settings
 from src.db.base import get_async_session
 from src.db.enums import MessageRole, ProjectState
@@ -67,16 +68,35 @@ async def on_group_message(message: Message) -> None:
         return
 
     # Игнорируем сервисные сообщения
-    if message.new_chat_members or message.left_chat_member:
+    if message.new_chat_members:
+        async with get_async_session() as session:
+            project_repo = ProjectRepository(session)
+            project = await project_repo.get_by_chat_id(message.chat.id)
+            if not project and message.chat.title:
+                parsed = ProjectParser.parse(message.chat.title)
+                if parsed:
+                    project, _ = await project_repo.upsert(
+                        project_code=parsed.project_code,
+                        chat_id=message.chat.id,
+                        title=message.chat.title,
+                        deadline_date=parsed.deadline_date,
+                    )
+            if project:
+                for user in message.new_chat_members:
+                    try:
+                        await MessageProcessor._store_client(session, project, user, message.chat.id)
+                    except Exception:
+                        logger.exception("Не удалось сохранить клиента при добавлении в чат")
+        return
+
+    if message.left_chat_member:
         return
 
     # Обрабатываем сообщение
     try:
         await MessageProcessor.process_message(message)
 
-        # Дополнительная проверка для state-machine согласования
-        await _check_agreement_confirmation(message)
-        await _check_close_confirmation(message)
+        # Обработка state-machine согласования выполняется в MessageProcessor
 
     except Exception as e:
         logger.exception(f"Ошибка обработки сообщения: {e}")
@@ -180,23 +200,6 @@ async def _check_close_confirmation(message: Message) -> None:
 async def on_private_message(message: Message) -> None:
     """Обрабатывает личные сообщения."""
     # Пока просто отвечаем справкой
-    help_text = (
-        "👋 Привет! Я бот мониторинга проектных групп.\n\n"
-        "<b>Команды (для владельца и админов):</b>\n"
-        "/whoami — показать ваш user_id\n"
-        "/projects — список проектов\n"
-        "/employees — список сотрудников\n"
-        "/addemployee — добавить сотрудника\n"
-        "/removeemployee — удалить сотрудника\n"
-        "/addadmin — назначить администратора (только владелец)\n"
-        "/removeadmin — снять администратора (только владелец)\n"
-        "/project — вручную сменить статус проекта\n"
-        "/deadlines — ближайшие дедлайны\n"
-        "/stats — общая статистика\n"
-        "/report — отчёт по проекту\n\n"
-        "<i>Добавьте меня в проектный чат с названием формата "
-        "'c-XXXX до DD.MM' для начала мониторинга.</i>"
-    )
-    await message.reply(help_text)
+    await message.reply(HELP_TEXT)
 
 

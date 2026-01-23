@@ -3,7 +3,7 @@
 import logging
 from datetime import date, timedelta
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.types import BufferedInputFile, Message
 
@@ -23,6 +23,32 @@ ACCESS_DENIED_TEXT = "⛔ Эта команда доступна только а
 OWNER_ONLY_TEXT = (
     "⛔ Только владелец может управлять списком администраторов."
 )
+
+HELP_TEXT = (
+    "👋 Привет! Я бот мониторинга проектных групп.\n\n"
+    "<b>Команды (для владельца и админов):</b>\n"
+    "/whoami — показать ваш user_id\n"
+    "/projects — список проектов\n"
+    "/employees — список сотрудников\n"
+    "/addemployee — добавить сотрудника\n"
+    "/removeemployee — удалить сотрудника\n"
+    "/addadmin — назначить администратора (только владелец)\n"
+    "/removeadmin — снять администратора (только владелец)\n"
+    "/project — вручную сменить статус проекта\n"
+    "/excludeproject — исключить проект из мониторинга и закрыть\n"
+    "/deadlines — ближайшие дедлайны\n"
+    "/stats — общая статистика\n"
+    "/report — отчёт по проекту\n\n"
+    "<i>Добавьте меня в проектный чат с названием формата "
+    "'c-XXXX до DD.MM' для начала мониторинга.</i>"
+)
+
+
+# === /help ===
+@router.message(Command("help"))
+async def cmd_help(message: Message) -> None:
+    """Отправляет список доступных команд."""
+    await message.reply(HELP_TEXT)
 
 
 def is_owner(user_id: int) -> bool:
@@ -82,49 +108,67 @@ async def cmd_projects(message: Message) -> None:
         ProjectState.CLOSED: "ЗАКРЫТО",
     }
 
+    settings = get_settings()
+    bot = Bot(token=settings.bot_token)
+
     async def fmt(p):
         deadline_str = p.deadline_date.strftime("%d.%m.%Y")
         state_str = state_labels.get(p.state, p.state.value)
-        
-        # Получаем клиентов из чата
-        async with get_async_session() as sess:
-            from aiogram import Bot
-            from src.config import get_settings
-            settings = get_settings()
-            bot = Bot(token=settings.bot_token)
-            
-            try:
-                # Получаем участников чата
-                from src.db.repositories import EmployeeRepository
+
+        clients_str = "—"
+        try:
+            async with get_async_session() as sess:
                 employee_repo = EmployeeRepository(sess)
-                
-                # Получаем всех администраторов чата
-                chat_admins = await bot.get_chat_administrators(p.chat_id)
-                admin_ids = {admin.user.id for admin in chat_admins}
-                
-                # Получаем всех сотрудников
-                employees = await employee_repo.get_all()
-                employee_ids = {emp.user_id for emp in employees}
-                
-                # Добавляем владельца
+                project_repo = ProjectRepository(sess)
+
+                employee_ids = await employee_repo.get_active_ids()
                 employee_ids.add(settings.owner_tg_id)
-                
-                # Получаем клиентов (те, кто не сотрудник, не владелец и не бот)
-                clients = []
-                for admin in chat_admins:
-                    if admin.user.id not in employee_ids and not admin.user.is_bot:
-                        username = admin.user.username or admin.user.first_name or str(admin.user.id)
-                        clients.append(username)
-                
-                clients_str = ", ".join(clients) if clients else "—"
-                
-            except Exception as e:
-                logger.error(f"Ошибка получения клиентов для проекта {p.project_code}: {e}")
-                clients_str = "—"
-            finally:
-                await bot.session.close()
-        
-        return f"• <code>{p.project_code}</code> | дедлайн {deadline_str} | chat_id {p.chat_id} | {state_str} | Клиенты: {clients_str}"
+
+                raw_clients = await project_repo.get_clients_in_project(p.chat_id)
+                client_ids = {
+                    c["user_id"] for c in raw_clients if c["user_id"] not in employee_ids
+                }
+
+                # Добавляем клиентов, зафиксированных в поле projects.clients
+                if p.clients:
+                    try:
+                        import json
+
+                        stored = json.loads(p.clients)
+                        for item in stored:
+                            uid = item.get("user_id")
+                            if uid and uid not in employee_ids:
+                                client_ids.add(uid)
+                    except Exception:
+                        logger.warning(f"Не удалось распарсить clients у {p.project_code}")
+
+            clients: list[str] = []
+            for uid in client_ids:
+                try:
+                    member = await bot.get_chat_member(p.chat_id, uid)
+                    user = member.user
+                    if user.is_bot:
+                        continue
+                    username = f"@{user.username}" if user.username else None
+                    fullname = " ".join(
+                        part for part in [user.first_name, user.last_name] if part
+                    )
+                    display = username or fullname or str(uid)
+                    clients.append(display)
+                except Exception as e:
+                    logger.warning(
+                        f"Не удалось получить клиента {uid} для проекта {p.project_code}: {e}"
+                    )
+
+            if clients:
+                clients_str = ", ".join(sorted(set(clients)))
+        except Exception as e:
+            logger.error(f"Ошибка получения клиентов для проекта {p.project_code}: {e}")
+
+        return (
+            f"• <code>{p.project_code}</code> | дедлайн {deadline_str} | chat_id {p.chat_id} | "
+            f"{state_str} | Клиенты: {clients_str}"
+        )
 
     active = [p for p in projects if p.state == ProjectState.AGREED]
     not_agreed = [p for p in projects if p.state == ProjectState.NOT_AGREED]
@@ -149,6 +193,7 @@ async def cmd_projects(message: Message) -> None:
             lines.append(await fmt(p))
 
     await message.reply("\n".join(line for line in lines if line != ""))
+    await bot.session.close()
 
 
 # === /employees ===
@@ -303,13 +348,64 @@ async def cmd_project_state(message: Message, command: CommandObject) -> None:
 
         await project_repo.update_state(project.id, state)
         project.state = state
+        
+        # Если проект закрывается, исключаем его из мониторинга
+        if state == ProjectState.CLOSED:
+            await project_repo.exclude_from_monitoring(project.id)
+            project.excluded_from_monitoring = True
+            reply_text = (
+                f"✅ Статус проекта {project.project_code} обновлён на {state.name}. "
+                f"Проект исключен из мониторинга."
+            )
+        else:
+            await project_repo.include_in_monitoring(project.id)
+            project.excluded_from_monitoring = False
+            reply_text = f"✅ Статус проекта {project.project_code} обновлён на {state.name}."
+
+        await message.reply(reply_text)
 
         notification_service = NotificationService(message.bot)
         await notification_service.notify_state_changed(project)
 
-    await message.reply(
-        f"✅ Статус проекта {project.project_code} обновлён на {state.name}."
-    )
+
+# === /excludeproject ===
+@router.message(Command("excludeproject"))
+async def cmd_exclude_project(message: Message, command: CommandObject) -> None:
+    """Исключить проект из мониторинга и перевести в CLOSED: /excludeproject <id|code>"""
+    if not message.from_user:
+        return
+
+    if not command.args:
+        await message.reply("❌ Использование: /excludeproject &lt;project_id|project_code&gt;")
+        return
+
+    target = command.args.strip()
+
+    async with get_async_session() as session:
+        if not await has_admin_access(message.from_user.id, session):
+            await message.reply(ACCESS_DENIED_TEXT)
+            return
+
+        project_repo = ProjectRepository(session)
+        project = None
+        if target.lstrip("-").isdigit():
+            num = int(target)
+            project = await project_repo.get_by_id(num) or await project_repo.get_by_chat_id(num)
+        if not project:
+            project = await project_repo.get_by_code(target.lower())
+        if not project:
+            await message.reply("❌ Проект не найден.")
+            return
+
+        await project_repo.update_state(project.id, ProjectState.CLOSED)
+        await project_repo.exclude_from_monitoring(project.id)
+        project.state = ProjectState.CLOSED
+        project.excluded_from_monitoring = True
+
+        notification_service = NotificationService(message.bot)
+        await notification_service.notify_state_changed(project)
+
+    await message.reply(f"✅ Проект {project.project_code} исключён из мониторинга и закрыт.")
 
 
 # === /addadmin ===
@@ -594,6 +690,114 @@ async def cmd_report(message: Message, command: CommandObject) -> None:
 
 
 
+# === /exclude ===
+@router.message(Command("exclude"))
+async def cmd_exclude(message: Message, command: CommandObject) -> None:
+    """Исключает проект из мониторинга."""
+    if not message.from_user:
+        return
+
+    if not command.args:
+        await message.reply(
+            "❌ Использование: /exclude &lt;project_id|project_code&gt;\n"
+            "Пример: /exclude c-1234"
+        )
+        return
+
+    target = command.args.strip()
+
+    async with get_async_session() as session:
+        if not await has_admin_access(message.from_user.id, session):
+            await message.reply(ACCESS_DENIED_TEXT)
+            return
+
+        project_repo = ProjectRepository(session)
+        project = None
+
+        if target.lstrip("-").isdigit():
+            numeric_target = int(target)
+            project = await project_repo.get_by_id(numeric_target)
+            if not project:
+                project = await project_repo.get_by_chat_id(numeric_target)
+
+        if not project:
+            project = await project_repo.get_by_code(target.lower())
+
+        if not project:
+            await message.reply("❌ Проект не найден.")
+            return
+
+        if project.excluded_from_monitoring:
+            await message.reply(f"ℹ️ Проект {project.project_code} уже исключен из мониторинга.")
+            return
+
+        await project_repo.exclude_from_monitoring(project.id)
+        
+        # Если проект закрыт, просто сообщаем об исключении
+        if project.state == ProjectState.CLOSED:
+            await message.reply(f"✅ Проект {project.project_code} исключен из мониторинга.")
+        else:
+            # Если проект не закрыт, переводим его в состояние CLOSED и исключаем из мониторинга
+            await project_repo.update_state(project.id, ProjectState.CLOSED)
+            project.state = ProjectState.CLOSED
+            project.excluded_from_monitoring = True
+            
+            notification_service = NotificationService(message.bot)
+            await notification_service.notify_state_changed(project)
+            
+            await message.reply(
+                f"✅ Проект {project.project_code} переведен в статус CLOSED и исключен из мониторинга."
+            )
+
+
+# === /include ===
+@router.message(Command("include"))
+async def cmd_include(message: Message, command: CommandObject) -> None:
+    """Включает проект в мониторинг."""
+    if not message.from_user:
+        return
+
+    if not command.args:
+        await message.reply(
+            "❌ Использование: /include &lt;project_id|project_code&gt;\n"
+            "Пример: /include c-1234"
+        )
+        return
+
+    target = command.args.strip()
+
+    async with get_async_session() as session:
+        if not await has_admin_access(message.from_user.id, session):
+            await message.reply(ACCESS_DENIED_TEXT)
+            return
+
+        project_repo = ProjectRepository(session)
+        project = None
+
+        if target.lstrip("-").isdigit():
+            numeric_target = int(target)
+            project = await project_repo.get_by_id(numeric_target)
+            if not project:
+                project = await project_repo.get_by_chat_id(numeric_target)
+
+        if not project:
+            project = await project_repo.get_by_code(target.lower())
+
+        if not project:
+            await message.reply("❌ Проект не найден.")
+            return
+
+        if not project.excluded_from_monitoring:
+            await message.reply(f"ℹ️ Проект {project.project_code} уже включен в мониторинг.")
+            return
+
+        await project_repo.include_in_monitoring(project.id)
+        project.excluded_from_monitoring = False
+        
+        await message.reply(f"✅ Проект {project.project_code} включен в мониторинг.")
+
+
+# === /runjob ===
 @router.message(Command("runjob"))
 async def cmd_runjob(message: Message, command: CommandObject) -> None:
     from src.scheduler.scheduler import (

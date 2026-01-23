@@ -21,8 +21,15 @@ class ParsedProject:
 class ProjectParser:
     """Парсер названий проектных чатов формата 'c-XXXX до DD.MM'."""
 
-    # Ищем обязательную часть в любом месте названия, допускаем лишний текст после неё
-    PATTERN = re.compile(r"([c\u0441]-\d+)\s+до\s+(\d{2})[./](\d{2})", re.IGNORECASE)
+    # Ищем обязательную часть в любом месте названия, допускаем лишние символы и год
+    PATTERN = re.compile(
+        r"([c\u0441\u0421]-\d+)[^0-9]{0,20}до[^0-9]{0,10}(\d{1,2})[./-](\d{1,2})(?:[./-]\d{2,4})?",
+        re.IGNORECASE,
+    )
+    FALLBACK_PATTERN = re.compile(
+        r"([c\u0441\u0421]-\d+)[^0-9]{0,20}(\d{1,2})[./-](\d{1,2})(?:[./-]\d{2,4})?",
+        re.IGNORECASE,
+    )
 
     @classmethod
     def parse(cls, title: str) -> Optional[ParsedProject]:
@@ -31,6 +38,8 @@ class ProjectParser:
         Дополнительные слова/строки после шаблона игнорируются.
         """
         match = cls.PATTERN.search(title.strip())
+        if not match:
+            match = cls.FALLBACK_PATTERN.search(title.strip())
         if not match:
             return None
 

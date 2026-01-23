@@ -1,6 +1,7 @@
 """Сервис уведомлений владельцу."""
 
 import logging
+import pytz
 from datetime import datetime
 from typing import Optional
 
@@ -50,7 +51,14 @@ class NotificationService:
         employees_in_chat: list[int],
     ) -> None:
         """Уведомление о превышении SLA (нет ответа > 1 часа)."""
-        opened_at_str = opened_at.strftime("%d.%m.%Y %H:%M MSK")
+        # Преобразуем время в МСК
+        tz = pytz.timezone(self.settings.timezone)
+        if opened_at.tzinfo is None:
+            opened_at = tz.localize(opened_at)
+        else:
+            opened_at = opened_at.astimezone(tz)
+            
+        opened_at_str = opened_at.strftime("%d.%m.%Y %H:%M") + " (МСК)"
 
         # Получаем имена сотрудников
         employee_names = await self._get_employee_names(employees_in_chat)
@@ -108,23 +116,30 @@ class NotificationService:
         }
         state_str = state_labels.get(project.state, project.state.value)
         
+        # Добавляем информацию о мониторинге
+        monitoring_status = "исключен из мониторинга" if project.excluded_from_monitoring else "в мониторинге"
+        
         # Разные сообщения в зависимости от статуса
         if project.state == ProjectState.AGREED:
             text = (
                 f"✅ Проект {project.project_code} согласован!\n"
-                f"📅 Дедлайн: {project.deadline_date.strftime('%d.%m.%Y')}"
+                f"📅 Дедлайн: {project.deadline_date.strftime('%d.%m.%Y')}\n"
+                f"🔍 Статус мониторинга: {monitoring_status}"
             )
         elif project.state == ProjectState.CLOSED:
             text = (
                 f"🎉 Проект {project.project_code} закрыт!\n"
-                f"📅 Дедлайн был: {project.deadline_date.strftime('%d.%m.%Y')}"
+                f"📅 Дедлайн был: {project.deadline_date.strftime('%d.%m.%Y')}\n"
+                f"🔍 Статус мониторинга: {monitoring_status}"
             )
         else:
             text = (
                 f"ℹ️ Статус проекта {project.project_code} обновлён: {state_str}\n"
-                f"📅 Дедлайн: {project.deadline_date.strftime('%d.%m.%Y')}"
+                f"📅 Дедлайн: {project.deadline_date.strftime('%d.%m.%Y')}\n"
+                f"🔍 Статус мониторинга: {monitoring_status}"
             )
         
+        # Отправляем только одно уведомление владельцу
         await self._broadcast(text, include_owner=True)
 
     async def notify_admin_action(self, project: Project, text: str) -> None:
@@ -138,12 +153,17 @@ class NotificationService:
     async def _broadcast(self, text: str, include_owner: bool = True) -> None:
         """Отправляет сообщение всем администраторам (и владельцу, если нужно)."""
         recipients = await self._get_admin_chat_ids(include_owner=include_owner)
+        
+        # Логируем отправку уведомлений
+        logger.info(f"Отправка уведомления {len(recipients)} получателям: {text[:50]}...")
+        
         for chat_id in recipients:
             try:
                 await self.bot.send_message(
                     chat_id=chat_id,
                     text=text,
                 )
+                logger.debug(f"Уведомление отправлено администратору {chat_id}")
             except Exception as e:
                 logger.error(f"Ошибка отправки уведомления администратору {chat_id}: {e}")
 

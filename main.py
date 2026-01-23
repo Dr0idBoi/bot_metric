@@ -20,13 +20,22 @@ from src.scheduler.scheduler import create_scheduler, setup_jobs
 
 # Настройка логирования
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.DEBUG,  # Устанавливаем уровень DEBUG для более подробного логирования
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
     handlers=[
         logging.StreamHandler(sys.stdout),
+        # Добавляем файловый обработчик для сохранения логов в файл
+        logging.FileHandler("bot.log", encoding="utf-8"),
     ],
 )
+
+# Настраиваем логирование для разных модулей
+logging.getLogger("src").setLevel(logging.DEBUG)  # Наш код с подробным логированием
+logging.getLogger("src.services").setLevel(logging.DEBUG)
+logging.getLogger("src.db").setLevel(logging.DEBUG)
+logging.getLogger("src.bot").setLevel(logging.DEBUG)
+logging.getLogger("src.scheduler").setLevel(logging.DEBUG)
 
 # Уменьшаем уровень логирования для библиотек
 logging.getLogger("aiogram").setLevel(logging.WARNING)
@@ -86,5 +95,3 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         logger.info("Получен сигнал остановки")
-
-

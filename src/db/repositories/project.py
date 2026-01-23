@@ -38,10 +38,11 @@ class ProjectRepository:
         return result.scalar_one_or_none()
 
     async def get_all_active(self) -> Sequence[Project]:
-        """Получить все проекты, кроме закрытых (для активных списков)."""
+        """Получить все проекты, кроме закрытых и исключенных из мониторинга."""
         result = await self.session.execute(
             select(Project)
             .where(Project.state != ProjectState.CLOSED)
+            .where(Project.excluded_from_monitoring == False)
             .order_by(Project.deadline_date)
         )
         return result.scalars().all()
@@ -174,8 +175,12 @@ class ProjectRepository:
     ) -> Sequence[Project]:
         """Получить проекты с дедлайном в ближайшие N дней."""
         from datetime import timedelta
+        from src.config import get_settings
+        import pytz
 
-        today = date.today()
+        settings = get_settings()
+        tz = pytz.timezone(settings.timezone)
+        today = datetime.now(tz).date()
         end_date = today + timedelta(days=days_ahead)
 
         result = await self.session.execute(
@@ -183,6 +188,7 @@ class ProjectRepository:
             .where(Project.deadline_date >= today)
             .where(Project.deadline_date <= end_date)
             .where(Project.state != ProjectState.CLOSED)
+            .where(Project.excluded_from_monitoring == False)
             .order_by(Project.deadline_date)
         )
         return result.scalars().all()
@@ -195,7 +201,9 @@ class ProjectRepository:
             select(Project).where(
                 (Project.last_message_at.is_(None))
                 | (Project.last_message_at < threshold_datetime)
-            ).where(Project.state != ProjectState.CLOSED)
+            )
+            .where(Project.state != ProjectState.CLOSED)
+            .where(Project.excluded_from_monitoring == False)
         )
         return result.scalars().all()
 
@@ -205,6 +213,22 @@ class ProjectRepository:
             update(Project)
             .where(Project.id == project_id)
             .values(clients=clients_json)
+        )
+        
+    async def exclude_from_monitoring(self, project_id: int) -> None:
+        """Исключить проект из мониторинга."""
+        await self.session.execute(
+            update(Project)
+            .where(Project.id == project_id)
+            .values(excluded_from_monitoring=True)
+        )
+        
+    async def include_in_monitoring(self, project_id: int) -> None:
+        """Включить проект в мониторинг."""
+        await self.session.execute(
+            update(Project)
+            .where(Project.id == project_id)
+            .values(excluded_from_monitoring=False)
         )
 
     async def get_clients_in_project(self, chat_id: int) -> list[dict]:

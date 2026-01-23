@@ -1,7 +1,8 @@
-"""Интеграция с OpenAI для генерации резюме."""
+"""Интеграция с OpenAI для генерации резюме через ProxyAPI."""
 
 import logging
-from typing import TYPE_CHECKING, Optional
+import json
+from typing import TYPE_CHECKING, Optional, Dict, Any
 
 from src.config import get_settings
 
@@ -25,21 +26,34 @@ class OpenAIService:
 
     @property
     def client(self):
-        """Lazy-загрузка клиента OpenAI."""
+        """Lazy-загрузка клиента OpenAI с поддержкой ProxyAPI."""
         if self._client is None and self.is_enabled:
             from openai import AsyncOpenAI
+            import httpx
+
+            http_client = httpx.AsyncClient(
+                timeout=60.0,
+                follow_redirects=True,
+                trust_env=True,
+            )
 
             self._client = AsyncOpenAI(
                 api_key=self.settings.openai_api_key,
-                base_url=self.settings.openai_base_url,  # Для ProxyAPI
+                base_url=self.settings.openai_base_url,
+                http_client=http_client,
+            )
+            logger.info(
+                f"OpenAI клиент инициализирован с моделью {self.settings.openai_model} "
+                f"и base_url {self.settings.openai_base_url}"
             )
         return self._client
 
     async def generate_project_summary(
         self, metrics: list["ProjectMetrics"]
     ) -> Optional[str]:
-        """Генерирует резюме по проекту."""
+        """Генерирует резюме по проекту через ProxyAPI."""
         if not self.is_enabled or not metrics:
+            logger.warning("OpenAI не включен или нет метрик для анализа")
             return None
 
         try:
@@ -68,24 +82,42 @@ class OpenAIService:
 НЕ выдумывай данные, опирайся только на предоставленные метрики.
 Будь кратким и конкретным."""
 
-            response = await self.client.chat.completions.create(
-                model=self.settings.openai_model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=500,
-                temperature=0.3,
-            )
-
-            return response.choices[0].message.content
+            logger.debug(f"Отправка запроса в OpenAI для проекта {m.project_code}")
+            
+            # Создаем запрос с подробным логированием
+            try:
+                response = await self.client.chat.completions.create(
+                    model=self.settings.openai_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=500,
+                    temperature=0.3,
+                )
+                
+                logger.debug(f"Получен ответ от OpenAI: {response.model_dump_json()[:100]}...")
+                return response.choices[0].message.content
+                
+            except Exception as api_error:
+                logger.error(f"Ошибка API OpenAI: {api_error}")
+                # Попробуем получить детали ошибки
+                error_details = str(api_error)
+                if hasattr(api_error, 'response'):
+                    try:
+                        error_details = json.dumps(api_error.response)
+                    except:
+                        pass
+                logger.error(f"Детали ошибки: {error_details}")
+                return None
 
         except Exception as e:
-            logger.error(f"Ошибка OpenAI: {e}")
+            logger.error(f"Общая ошибка OpenAI: {e}", exc_info=True)
             return None
 
     async def generate_global_summary(
         self, metrics: list["GlobalMetrics"]
     ) -> Optional[str]:
-        """Генерирует общее резюме по всем проектам."""
+        """Генерирует общее резюме по всем проектам через ProxyAPI."""
         if not self.is_enabled or not metrics:
+            logger.warning("OpenAI не включен или нет метрик для анализа")
             return None
 
         try:
@@ -133,17 +165,32 @@ class OpenAIService:
 Формат: короткие буллеты (3-5 пунктов).
 НЕ выдумывай данные, опирайся только на предоставленные метрики."""
 
-            response = await self.client.chat.completions.create(
-                model=self.settings.openai_model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=400,
-                temperature=0.3,
-            )
-
-            return response.choices[0].message.content
+            logger.debug("Отправка запроса в OpenAI для глобального анализа")
+            
+            # Создаем запрос с подробным логированием
+            try:
+                response = await self.client.chat.completions.create(
+                    model=self.settings.openai_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=400,
+                    temperature=0.3,
+                )
+                
+                logger.debug(f"Получен ответ от OpenAI: {response.model_dump_json()[:100]}...")
+                return response.choices[0].message.content
+                
+            except Exception as api_error:
+                logger.error(f"Ошибка API OpenAI: {api_error}")
+                # Попробуем получить детали ошибки
+                error_details = str(api_error)
+                if hasattr(api_error, 'response'):
+                    try:
+                        error_details = json.dumps(api_error.response)
+                    except:
+                        pass
+                logger.error(f"Детали ошибки: {error_details}")
+                return None
 
         except Exception as e:
-            logger.error(f"Ошибка OpenAI: {e}")
+            logger.error(f"Общая ошибка OpenAI: {e}", exc_info=True)
             return None
-
-

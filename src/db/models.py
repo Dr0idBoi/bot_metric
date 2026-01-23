@@ -62,6 +62,9 @@ class Project(Base):
     
     # Список клиентов (JSON array с user_id и username)
     clients: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    
+    # Флаг исключения из мониторинга
+    excluded_from_monitoring: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(

@@ -1,11 +1,12 @@
 """Обработчик входящих сообщений."""
 
+import json
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
-from aiogram.types import Message
+from aiogram.types import Message, User
 
 from src.config import get_settings
 from src.db.base import get_async_session
@@ -72,6 +73,48 @@ class MessageProcessor:
         # Обычный пользователь
         return MessageRole.USER
 
+    @staticmethod
+    async def _store_client(session, project, user: User, chat_id: int) -> None:
+        """Сохраняет клиента в проекте (если он не сотрудник/владелец/бот/админ)."""
+        settings = get_settings()
+        if not user or user.is_bot:
+            return
+        if user.id == settings.owner_tg_id:
+            return
+
+        employee_repo = EmployeeRepository(session)
+        if await employee_repo.is_employee(user.id):
+            return
+
+        # Проверяем, что это не админ чата
+        try:
+            from src.bot.bot import create_bot
+
+            bot = create_bot()
+            member = await bot.get_chat_member(chat_id, user.id)
+            if member.status in ("administrator", "creator"):
+                await bot.session.close()
+                return
+            await bot.session.close()
+        except Exception:
+            logger.debug("Не удалось проверить статус участника, сохраняем как клиента", exc_info=True)
+
+        clients = []
+        if project.clients:
+            try:
+                clients = json.loads(project.clients)
+            except Exception:
+                logger.warning("Не удалось распарсить clients JSON, перезаписываем список")
+                clients = []
+
+        if any(c.get("user_id") == user.id for c in clients):
+            return
+
+        clients.append({"user_id": user.id, "username": user.username})
+        project_repo = ProjectRepository(session)
+        await project_repo.update_clients(project.id, json.dumps(clients))
+        project.clients = json.dumps(clients)
+
     @classmethod
     async def process_message(cls, message: Message) -> None:
         """
@@ -88,7 +131,22 @@ class MessageProcessor:
         chat_title = message.chat.title or ""
         user_id = message.from_user.id
         message_id = message.message_id
-        message_date = message.date
+        settings = get_settings()
+        tz = settings.timezone
+        tzinfo = timezone.utc
+        try:
+            import pytz
+
+            tzinfo = pytz.timezone(tz)
+        except Exception:
+            tzinfo = timezone.utc  # fallback
+
+        # Telegram date is UTC; приводим к заданному часовому поясу
+        message_date = (
+            message.date.replace(tzinfo=timezone.utc).astimezone(tzinfo)
+            if message.date.tzinfo is None
+            else message.date.astimezone(tzinfo)
+        )
 
         async with get_async_session() as session:
             project_repo = ProjectRepository(session)
@@ -146,6 +204,13 @@ class MessageProcessor:
 
             # Обновляем last_message_at
             await project_repo.update_last_message_at(project.id, message_date)
+
+            # Фиксируем клиентов в проекте (по сообщениям)
+            if role == MessageRole.USER:
+                try:
+                    await cls._store_client(session, project, message.from_user, chat_id)
+                except Exception:
+                    logger.exception("Не удалось обновить список клиентов для проекта")
 
             # Обрабатываем SLA-таймер
             await cls._process_sla_timer(
@@ -247,18 +312,27 @@ class MessageProcessor:
           - при совпадении паттерна согласования (agreement_confirm_pattern) переводим в AGREED
             и уведомляем админов (без владельца) о необходимости отправить ссылку на подпись,
             затем уведомляем всех о смене статуса;
-          - при ответе с "закрыто" переводим в CLOSED и уведомляем всех.
+          - при ответе с "закрыто" переводим в CLOSED, исключаем из мониторинга и уведомляем всех.
         """
+        logger.debug(f"Обработка состояния проекта {project.project_code}, роль: {role}, текст: {text[:50] if text else None}")
         if not text:
+            logger.debug("Пустой текст, пропускаем обработку состояния")
             return
             
         settings = get_settings()
         project_repo = ProjectRepository(session)
+        
+        # Логируем текущее состояние проекта
+        logger.debug(
+            f"Текущее состояние проекта {project.project_code}: {project.state}, "
+            f"excluded_from_monitoring: {project.excluded_from_monitoring}"
+        )
 
         # 1) Сотрудник/владелец/админ прислал шаблон — сохраняем его как шаблон согласования/закрытия
         if role in (MessageRole.EMPLOYEE, MessageRole.OWNER):
             # Шаблон на согласование ТЗ (ищем ключевые слова)
             if re.search(r"подписани[яе]\s+тз", text, flags=re.IGNORECASE):
+                logger.debug(f"Обнаружен шаблон согласования ТЗ в сообщении {message_id}")
                 await project_repo.set_agreement_template(project.id, message_id, message_date)
                 logger.info(
                     f"Проект {project.project_code}: сохранён шаблон согласования ТЗ (message_id={message_id})"
@@ -269,44 +343,58 @@ class MessageProcessor:
             if re.search(r"подписани[яe].{0,30}закрыва", text, flags=re.IGNORECASE) or re.search(
                 r"проект\s+закончен", text, flags=re.IGNORECASE
             ):
+                logger.debug(f"Обнаружен шаблон закрытия проекта в сообщении {message_id}")
                 await project_repo.set_agreement_template(project.id, message_id, message_date)
                 logger.info(
                     f"Проект {project.project_code}: сохранён шаблон закрытия проекта (message_id={message_id})"
                 )
                 return
 
-        # 2) Клиент ответил на шаблон — обрабатываем подтверждение
-        if role == MessageRole.USER and replied_to_message_id and project.agreement_message_id:
-            if replied_to_message_id != project.agreement_message_id:
+        # 2) Клиент ответил/написал после шаблона — обрабатываем подтверждение
+        if role == MessageRole.USER:
+            if project.state == ProjectState.CLOSED:
+                logger.debug("Проект закрыт, ответы клиента игнорируются")
                 return
 
-            # Подтверждение согласования (настройка через AGREEMENT_CONFIRM_REGEX)
-            if settings.agreement_confirm_pattern.search(text):
-                await project_repo.set_agreed(project.id, message_id, message_date)
-                logger.info(
-                    f"Проект {project.project_code}: клиент подтвердил согласование (message_id={message_id})"
+            if project.agreement_message_id:
+                if replied_to_message_id:
+                    logger.debug(
+                        f"Клиент ответил на сообщение {replied_to_message_id}, шаблон: {project.agreement_message_id}"
+                    )
+                    if replied_to_message_id != project.agreement_message_id:
+                        logger.debug("Ответ не на шаблон, пропускаем")
+                        return
+                else:
+                    if project.agreement_sent_at and message_date < project.agreement_sent_at:
+                        logger.debug("Сообщение пришло до отправки шаблона, пропускаем")
+                        return
+            else:
+                logger.debug(
+                    f"Для проекта {project.project_code} нет зафиксированного шаблона, но пришло сообщение от клиента; проверяем по тексту."
                 )
-                # Уведомляем администраторам (без владельца) — нужно отправить ссылку цифровой подписи
-                from src.services.notifications import NotificationService
-                from src.bot.bot import create_bot
 
-                bot = create_bot()
-                notif = NotificationService(bot)
-                await notif.notify_admin_action(
-                    project,
-                    "✅ Клиент подтвердил согласование. Пожалуйста, отправьте ему ссылку на цифровую подпись/подписание документов.",
-                )
-                # Также уведомляем всех о смене статуса (включая владельца)
-                project.state = ProjectState.AGREED
-                await notif.notify_state_changed(project)
-                await bot.session.close()
-                return
-
-            # Подтверждение закрытия проекта
             if settings.close_confirm_pattern.search(text):
+                logger.debug(f"Обнаружено подтверждение закрытия в сообщении {message_id}")
+
+                if project.state == ProjectState.CLOSED:
+                    logger.info(f"Проект {project.project_code} уже в состоянии CLOSED, проверяем мониторинг")
+                    if not project.excluded_from_monitoring:
+                        logger.info(f"Исключаем проект {project.project_code} из мониторинга")
+                        await project_repo.exclude_from_monitoring(project.id)
+                        project.excluded_from_monitoring = True
+
+                        from src.services.notifications import NotificationService
+                        from src.bot.bot import create_bot
+                        bot = create_bot()
+                        notif = NotificationService(bot)
+                        await notif.notify_state_changed(project)
+                        await bot.session.close()
+                    return
+
                 await project_repo.update_state(project.id, ProjectState.CLOSED)
+                await project_repo.exclude_from_monitoring(project.id)
                 logger.info(
-                    f"Проект {project.project_code}: клиент подтвердил закрытие (message_id={message_id})"
+                    f"Проект {project.project_code}: клиент подтвердил закрытие и исключен из мониторинга (message_id={message_id})"
                 )
                 from src.services.notifications import NotificationService
                 from src.bot.bot import create_bot
@@ -314,6 +402,66 @@ class MessageProcessor:
                 bot = create_bot()
                 notif = NotificationService(bot)
                 project.state = ProjectState.CLOSED
+                project.excluded_from_monitoring = True
+                await notif.notify_state_changed(project)
+                await bot.session.close()
+                return
+
+            if settings.agreement_confirm_pattern.search(text):
+                logger.debug(f"Обнаружено подтверждение согласования в сообщении {message_id}")
+
+                if project.state == ProjectState.AGREED:
+                    logger.info(f"Проект {project.project_code} уже в состоянии AGREED, пропускаем")
+                    return
+
+                await project_repo.set_agreed(project.id, message_id, message_date)
+                logger.info(
+                    f"Проект {project.project_code}: клиент подтвердил согласование (message_id={message_id})"
+                )
+                from src.services.notifications import NotificationService
+                from src.bot.bot import create_bot
+
+                bot = create_bot()
+                notif = NotificationService(bot)
+                await notif.notify_admin_action(
+                    project,
+                    "✓ Клиент подтвердил согласование. Пожалуйста, отправьте ему ссылку на цифровую подпись/подписание документов.",
+                )
+                project.state = ProjectState.AGREED
+                await notif.notify_state_changed(project)
+                await bot.session.close()
+                return
+
+            if settings.close_confirm_pattern.search(text):
+                logger.debug(f"Обнаружено подтверждение закрытия в сообщении {message_id}")
+
+                if project.state == ProjectState.CLOSED:
+                    logger.info(f"Проект {project.project_code} уже в состоянии CLOSED, проверяем мониторинг")
+                    if not project.excluded_from_monitoring:
+                        logger.info(f"Исключаем проект {project.project_code} из мониторинга")
+                        await project_repo.exclude_from_monitoring(project.id)
+                        project.excluded_from_monitoring = True
+
+                        from src.services.notifications import NotificationService
+                        from src.bot.bot import create_bot
+                        bot = create_bot()
+                        notif = NotificationService(bot)
+                        await notif.notify_state_changed(project)
+                        await bot.session.close()
+                    return
+
+                await project_repo.update_state(project.id, ProjectState.CLOSED)
+                await project_repo.exclude_from_monitoring(project.id)
+                logger.info(
+                    f"Проект {project.project_code}: клиент подтвердил закрытие и исключен из мониторинга (message_id={message_id})"
+                )
+                from src.services.notifications import NotificationService
+                from src.bot.bot import create_bot
+
+                bot = create_bot()
+                notif = NotificationService(bot)
+                project.state = ProjectState.CLOSED
+                project.excluded_from_monitoring = True
                 await notif.notify_state_changed(project)
                 await bot.session.close()
                 return
